@@ -1,0 +1,83 @@
+name: APK 32-bit
+on: workflow_dispatch
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.101.0
+  CANCUT_ABI: armeabi-v7a
+defaults:
+  run:
+    shell: bash
+jobs:
+  android:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: thumanggors/cancut
+          ref: 87931db7490f257285aeee2042f532f36c18efde
+      - name: Ubah source menjadi 32-bit
+        run: |
+          cat > "$RUNNER_TEMP/patch32.py" <<'PATCH'
+          from pathlib import Path
+          def ganti(f, a, b, n=1):
+              p=Path(f); s=p.read_text(encoding="utf8"); assert s.count(a)==n,(f,a,s.count(a)); p.write_text(s.replace(a,b),encoding="utf8",newline="\n")
+          ganti("android/alat.py",'TRIPLE = {"arm64-v8a": "aarch64-linux-android",','TRIPLE = {"armeabi-v7a": "armv7-linux-androideabi", "arm64-v8a": "aarch64-linux-android",')
+          ganti("android/buat.py",'abi = "x86_64" if uji else "arm64-v8a"','abi = "x86_64" if uji else os.environ.get("CANCUT_ABI", "armeabi-v7a")')
+          ganti("android/buat.py",'else ROOT / "dist" / f"CanCut-{versi}.apk"','else ROOT / "dist" / f"CanCut-{versi}-{abi}.apk"')
+          f="alat/ffmpeg_android.py"
+          ganti(f,'ABI = {"aarch64": "arm64-v8a",','ABI = {"arm": "armeabi-v7a", "aarch64": "arm64-v8a",')
+          ganti(f,'dari ELF 64-bit."""','dari ELF 32-bit atau 64-bit."""')
+          ganti(f,'''    phoff, phn = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 56)[0]
+              seg = [struct.unpack_from("<IIQQQQQQ", b, phoff + 56 * i) for i in range(phn)]
+          ''','''    if b[4] == 1:  # ELF32: susunan header dan segmennya berbeda
+                  phoff, phn = struct.unpack_from("<I", b, 28)[0], struct.unpack_from("<H", b, 44)[0]
+                  seg = [(t, fl, off, va, pa, fs, ms, al) for t, off, va, pa, fs, ms, fl, al in (struct.unpack_from("<8I", b, phoff + 32 * i) for i in range(phn))]
+                  entri, lebar = "<iI", 8
+              else:
+                  phoff, phn = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 56)[0]
+                  seg = [struct.unpack_from("<IIQQQQQQ", b, phoff + 56 * i) for i in range(phn)]
+                  entri, lebar = "<qQ", 16
+          ''')
+          ganti(f,'tag = [struct.unpack_from("<qQ", b, dyn[2] + 16 * i) for i in range(dyn[5] // 16)]','tag = [struct.unpack_from(entri, b, dyn[2] + lebar * i) for i in range(dyn[5] // lebar)]')
+          f="alat/whisper_android.py"
+          ganti(f,'for abi in ("arm64-v8a", "x86_64"):','for abi in ("armeabi-v7a",):')
+          ganti(f,'"-DGGML_BACKEND_DL=ON", "-DGGML_CPU_ALL_VARIANTS=ON",','"-DANDROID_ARM_NEON=ON",')
+          ganti(f,'    tujuan = ROOT / "vendor/android" / abi\n','    tujuan = ROOT / "vendor/android" / abi\n    tujuan.mkdir(parents=True, exist_ok=True)\n')
+          ganti("alat/lisensi.py",'"aarch64-linux-android"):','"armv7-linux-androideabi"):')
+          ganti("alat/lisensi.py",'["aarch64"]','["arm"]')
+          PATCH
+          python "$RUNNER_TEMP/patch32.py"
+      - name: Bahan (model, huruf, lisensi) dari proyek asli
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG=$(python -c 'import json; print(json.load(open("alat/bahan.json"))["tag"])')
+          gh release download "$TAG" -R thumanggors/cancut -p cancut-bahan.zip -D target
+          python alat/bahan.py buka target/cancut-bahan.zip
+      - name: Alat build
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target armv7-linux-androideabi
+          S="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat"
+          yes | "$S" --licenses > /dev/null || true
+          "$S" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" "cmake;3.22.1" > /dev/null
+          echo "CANCUT_SDK=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "CANCUT_JDK=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+      - name: FFmpeg 32-bit
+        run: python alat/ffmpeg_android.py arm
+      - name: whisper.cpp 32-bit (subtitle otomatis; boleh gagal)
+        continue-on-error: true
+        run: python alat/whisper_android.py
+      - name: Kunci tanda tangan sementara
+        run: |
+          mkdir -p rahasia
+          openssl rand -hex 24 | tr -d '\r\n' > rahasia/android-sandi.txt
+          "$CANCUT_JDK/bin/keytool" -genkeypair -keystore rahasia/android.p12 -storetype PKCS12 -storepass:file rahasia/android-sandi.txt -alias cancut -keyalg RSA -keysize 3072 -validity 3650 -dname CN=CanCut
+      - name: Buat APK
+        run: python android/buat.py --tanpa-daftar
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CanCut-32bit
+          path: dist/CanCut-*.apk
+          if-no-files-found: error
